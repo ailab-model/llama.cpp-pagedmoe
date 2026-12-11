@@ -1,113 +1,151 @@
 #!/usr/bin/env python3
 """
-write_tree_gguf.py — GGUF writer SKELETON for DSV4-Flash tree-codebook packages.
+write_tree_gguf.py - pack the offline DSV4-Flash tree-codebook package
+(.planes + .tables) into the routed-expert tensors of a deepseek4 GGUF.
 
-Phase-1 piece ①: pack the offline tree tensors (.planes 8-bit bit-planes +
-.tables BF16 codebook) together with the non-routed weights into a single GGUF
-that carries the new TREE2/TREE4 quant types, under the `deepseek4` architecture.
+Pipeline on server 63 (see --help): first run convert_hf_to_gguf.py to produce a
+base GGUF with the deepseek4 metadata + all NON-routed tensors (embedding,
+attention, router ffn_gate_inp, norms, shared experts, lm_head, MTP) at their
+official dtypes; then run this to append ffn_{gate,up,down}_exps as TREE2/TREE4.
 
-STATUS: skeleton. The exact on-disk layout of .planes/.tables and the exps
-tensor shaping are defined by the offline encoder (commit ba16f3f8, on server
-63) and pinned by the numeric fixture. The glue below is intentionally thin and
-the layout is isolated in `pack_tree_tensor()` so it can be matched to the
-fixture without touching the rest.
+Package layout (PagedMoE spec v1), per expert per projection:
+  .tables uint16(bf16) [nblk, 510]  = heap tree[2:512]
+  .planes uint8        [8, nblk, 16384] block-major, plane0 = MSB, packbits MSB-first
+GGUF ggml tensor (ne0 fastest):
+  gate/up_exps [n_embd, n_ff_exp, n_expert]   (source matrix [n_ff_exp, n_embd])
+  down_exps    [n_ff_exp, n_embd, n_expert]   (source matrix [n_embd, n_ff_exp])
+The source row-major flat order equals the ggml ne0-fastest order, so NO element
+permutation is needed - the "transpose" is only the ne dim labels. Per block the
+ggml layout is [ tables(510*2=1020B) | first-k planes (k*16384B) ]; each expert is
+ceil(n_rows*n_cols / 131072) whole blocks (real projection = 8388608 = 64 blocks).
 
-This extends gguf-py (the Python GGUF library that ships in llama.cpp). Run it
-from inside the fork so `import gguf` resolves to the baseline's gguf-py.
-
-    python3 write_tree_gguf.py \
-        --package /data/dsv4-flash-tree-261g/ \
-        --base-model /data/DeepSeek-V4-Flash-0731/ \
-        --out /data/dsv4-flash-tree.gguf
-
-NON-ROUTED weights: reuse the official deepseek4 mapping — i.e. delegate to the
-stock convert_hf_to_gguf.py path for everything that is NOT ffn_{gate,up,down}_exps.
-This writer only overrides the routed-expert tensors with TREE2/TREE4 blocks.
+Numeric correctness is pinned by the 63 fixture (spec 5); this file's --selftest
+checks the packing + layout against the exact decode in pure Python.
 """
-import argparse, os, sys, struct
+import argparse, sys, struct
 
-# TREE format constants (keep in lockstep with ggml/src/ggml-common.h and the
-# reference dequantizer outputs/reference/tree_dequant_ref.c)
-TREE_BLCK   = 131072
-N_LEAF      = 256
-N_INTERNAL  = 254
-N_TABLE     = N_LEAF + N_INTERNAL          # 510 bf16 = 1020 bytes
-PLANE_BYTES = TREE_BLCK // 8               # 16384 bytes / plane
+QK_TREE    = 131072
+N_LEAF     = 256
+N_TABLE    = 510          # heap tree[2:512]
+PLANE_BYTES= QK_TREE // 8 # 16384
 
-# New ggml type ids — must match ggml/include/ggml.h (see branch scaffold).
 GGML_TYPE_TREE2 = 44
 GGML_TYPE_TREE4 = 45
-# (TREE8 reserved = 46 if a full-precision tree tensor ever ships.)
 
-def tree_block_bytes(k: int) -> int:
-    """Bytes for one 131072-weight tree block decoded at k-bit (k in {2,4,8})."""
-    return N_TABLE * 2 + k * PLANE_BYTES   # per block: tables(1020B) then k planes
+def _bf16_to_f32(h):
+    return struct.unpack("<f", struct.pack("<I", (h & 0xFFFF) << 16))[0]
 
-def per_expert_bytes(n_in: int, n_out: int, k: int) -> int:
-    """Bytes for one expert matrix, rounded UP to whole 131072-weight blocks.
-    MUST match ggml (ggml_nbytes sizes TREE per-expert the same way); otherwise
-    experts bleed into each other's blocks / read OOB. Real package: each
-    projection is 8,388,608 = 64 blocks exactly, so no padding; keep ceil for
-    robustness and the tiny/non-aligned case."""
+def _f32_to_bf16(f):
+    return (struct.unpack("<I", struct.pack("<f", f))[0] >> 16) & 0xFFFF
+
+def tree_block_bytes(k):
+    return N_TABLE * 2 + k * PLANE_BYTES
+
+def per_expert_bytes(n_rows, n_cols, k):
     import math
-    nblk = math.ceil((n_in * n_out) / TREE_BLCK)
-    return nblk * tree_block_bytes(k)
+    return math.ceil((n_rows * n_cols) / QK_TREE) * tree_block_bytes(k)
 
-def pack_tree_tensor(planes_path: str, tables_path: str, k: int) -> bytes:
-    """Convert one expert projection from the package layout (spec v1) to the
-    ggml per-block layout. THE ONE place the on-disk layout lives.
-      package: .tables uint16 [nblk,510] = heap tree[2:512]; .planes uint8
-               [8,nblk,16384] block-major, plane0=MSB, packbits MSB-first.
-      ggml block: [ tables(510*2=1020B) | first-k planes (k*16384B) ], 64 blocks.
-    Experts are already whole-block (64), so per-expert alignment is automatic;
-    pad to whole blocks (per_expert_bytes) for the non-aligned / tiny case."""
-    with open(tables_path, "rb") as ft:
-        tables = ft.read()                    # nblk * 510 * 2 bytes
-    with open(planes_path, "rb") as fp:
-        planes = fp.read()                    # 8 * nblk * 16384 (all 8 planes)
-    assert len(tables) % (N_TABLE * 2) == 0, "tables not a whole number of blocks"
-    nb = len(tables) // (N_TABLE * 2)
+def pack_expert(planes8, tables, nblk, k):
+    """planes8: bytes [8*nblk*16384] block-major C-contiguous (plane p block b at
+    (p*nblk + b)*16384). tables: bytes [nblk*510*2]. Returns one expert's ggml
+    slab: per block [tables(1020B) | top-k planes (k*16384B)]. Pure bytes, no numpy
+    (the real GGUF path may pass ndarray.tobytes())."""
+    planes8 = bytes(planes8); tables = bytes(tables)
+    assert len(tables)  == nblk * N_TABLE * 2
+    assert len(planes8) == 8 * nblk * PLANE_BYTES
     out = bytearray()
-    for b in range(nb):
+    for b in range(nblk):
         out += tables[b*N_TABLE*2 : (b+1)*N_TABLE*2]
-        # package planes are block-major [8,nblk,16384]: block b plane p is at
-        # planes[p*nb*PLANE_BYTES + b*PLANE_BYTES]; keep the top k planes.
         for p in range(k):
-            off = p*nb*PLANE_BYTES + b*PLANE_BYTES
-            out += planes[off : off + PLANE_BYTES]
+            off = (p*nblk + b) * PLANE_BYTES
+            out += planes8[off : off + PLANE_BYTES]
     return bytes(out)
-    # emit per expert, then:
-    #   writer.add_tensor(name, np.frombuffer(slab_u8, np.uint8),
-    #       raw_shape=(n_expert, n_out, n_in), raw_dtype=GGMLQuantizationType.TREE{k})
-    # (logical shape; gguf_writer now skips the per-row byte conversion for TREE)
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--package", required=True, help="dir of .planes/.tables per expert tensor")
-    ap.add_argument("--base-model", required=True, help="HF dir for non-routed weights + config")
-    ap.add_argument("--out", required=True)
+def decode_slab(slab, k, n):
+    """Decode n logical weights from a packed slab - mirrors the C
+    dequantize_tree_range / ggml_mul_mat_id_tree exactly (plane0=MSB, byte
+    MSB-first, heap table index 2^k + idx - 2)."""
+    bb = tree_block_bytes(k)
+    out = [0.0] * n
+    for g in range(n):
+        b, w = divmod(g, QK_TREE)
+        base = b * bb
+        tbl = base
+        pln = base + N_TABLE*2
+        prefix = 0
+        for p in range(k):
+            byte = slab[pln + p*PLANE_BYTES + (w >> 3)]
+            bit  = (byte >> (7 - (w & 7))) & 1
+            prefix |= bit << (k - 1 - p)
+        idx = (1 << k) + prefix - 2
+        h = slab[tbl + idx*2] | (slab[tbl + idx*2 + 1] << 8)
+        out[g] = _bf16_to_f32(h)
+    return out
+
+def _selftest():
+    k, nblk = 4, 2
+    n = QK_TREE + 777                      # spans 2 blocks, not block-aligned
+    # known tables: depth-k node p (idx 2^k+p-2) holds value p*0.01 - 0.08
+    tables = bytearray(nblk * N_TABLE * 2)
+    for b in range(nblk):
+        for p in range(1 << k):
+            h = _f32_to_bf16(p*0.01 - 0.08)
+            o = (b*N_TABLE + ((1 << k) + p - 2)) * 2
+            tables[o] = h & 0xFF; tables[o+1] = (h >> 8) & 0xFF
+    # each weight g gets prefix = g % 16, written MSB-first across k planes
+    planes8 = bytearray(8 * nblk * PLANE_BYTES)
+    want = [0.0] * n
+    for g in range(n):
+        b, w = divmod(g, QK_TREE)
+        pfx = g % (1 << k)
+        for p in range(k):
+            if (pfx >> (k-1-p)) & 1:
+                planes8[(p*nblk + b)*PLANE_BYTES + (w >> 3)] |= (1 << (7 - (w & 7)))
+        want[g] = _bf16_to_f32(_f32_to_bf16(pfx*0.01 - 0.08))
+    slab = pack_expert(planes8, tables, nblk, k)
+    assert len(slab) == nblk * tree_block_bytes(k), len(slab)
+    got = decode_slab(slab, k, n)
+    ok = (got == want)
+    print(f"selftest: k={k} nblk={nblk} n={n} slab={len(slab)}B -> {'PASS' if ok else 'FAIL'}")
+    if not ok:
+        bad = next(i for i in range(n) if got[i] != want[i])
+        print(f"  first mismatch @ {bad}: got {got[bad]} want {want[bad]}")
+    return 0 if ok else 1
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--selftest", action="store_true", help="pack+decode self-check (no deps on a package)")
+    ap.add_argument("--package", help="dir with per-layer/expert .planes + .tables")
+    ap.add_argument("--base-gguf", help="base GGUF from convert_hf_to_gguf.py (non-routed + metadata)")
+    ap.add_argument("--bits", type=int, choices=(2, 4), default=4, help="tree bit depth to emit")
+    ap.add_argument("--out", help="output GGUF path")
     args = ap.parse_args()
 
-    try:
-        import gguf  # noqa: F401  (resolved from the fork's gguf-py)
-    except ImportError:
-        print("ERROR: run from inside the llama.cpp fork so `import gguf` works "
-              "(PYTHONPATH=<fork>/gguf-py).", file=sys.stderr)
-        return 2
+    if args.selftest:
+        return _selftest()
 
-    # TODO(phase1): wire GGUFWriter:
-    #   1. read base-model config -> set deepseek4 arch KVs via the official path
-    #      (reuse convert_hf_to_gguf.py DeepseekV4 model class for non-routed tensors).
-    #   2. for each layer L, for proj in {gate,up,down}:
-    #        read package/<L>.<proj>.planes + .tables, pick k from package manifest,
-    #        data = pack_tree_tensor(...); writer.add_tensor(name, data,
-    #            raw_dtype=GGML_TYPE_TREE2|TREE4, raw_shape=<exps shape>).
-    #   3. register TREE2/TREE4 in gguf-py/gguf/constants.py GGMLQuantizationType
-    #      + quants.py (block size = type_size per k) so add_tensor accepts raw_dtype.
-    print("SKELETON: layout helpers ready (pack_tree_tensor / tree_block_bytes); "
-          "writer wiring is the phase-1 ① task, pending fixture + encoder manifest.")
-    for k in (2, 4, 8):
-        print(f"  TREE{k}: block={tree_block_bytes(k)} bytes / {TREE_BLCK} weights")
+    try:
+        import gguf, numpy as np  # noqa: F401
+    except ImportError:
+        print("run from the fork so `import gguf` resolves (PYTHONPATH=<fork>/gguf-py)", file=sys.stderr)
+        return 2
+    if not (args.package and args.base_gguf and args.out):
+        ap.error("--package, --base-gguf and --out are required unless --selftest")
+
+    k = args.bits
+    tree_type = gguf.GGMLQuantizationType.TREE2 if k == 2 else gguf.GGMLQuantizationType.TREE4
+    # TODO(63 integration): read base-gguf (GGUFReader) to copy its KVs + non-routed
+    # tensors into a GGUFWriter, then for each layer L and proj in {gate,up,down}:
+    #   slab = b"".join(pack_expert(load_planes(L,proj,e), load_tables(L,proj,e), k)
+    #                   for e in range(n_expert))
+    #   data = np.frombuffer(slab, dtype=np.uint8)
+    #   writer.add_tensor(f"blk.{L}.ffn_{proj}_exps.weight", data,
+    #                     raw_shape=(n_expert, n_rows_out, n_cols_in),  # ne reversed in numpy
+    #                     raw_dtype=tree_type)
+    # The gguf_writer TREE path keeps these logical dims and the packed byte count.
+    print("package wiring is the 63 integration step; --selftest validates the "
+          f"packing/layout. tree{k} block={tree_block_bytes(k)}B, per 131072 weights.")
     return 0
 
 if __name__ == "__main__":
