@@ -152,6 +152,52 @@ static const struct { const char * match; tensor_filler fill; } TENSOR_FILLERS[]
     { "rope_factors", fill_rope_factors },
 };
 
+// DSV4-Flash tree-codebook smoke: set LLAMA_ARCHS_TREE_MOE=2 or 4 to emit the
+// MoE ffn_*_exps as TREE2/TREE4 and exercise the tree MoE forward path.
+static int tree_moe_k() {
+    const char * e = getenv("LLAMA_ARCHS_TREE_MOE");
+    if (!e) return 0;
+    int k = atoi(e);
+    return (k == 2 || k == 4) ? k : 0;
+}
+
+// encode a logical f32 weight array into packed tree bytes (same layout the
+// decoder reads: 510 bf16 tables [256 leaves + 254 internal, depths 1..7] then
+// k MSB bit-planes, 131072 weights per block). A plain k-bit bucket quantizer -
+// enough to produce finite, input-correlated weights for a mechanical smoke.
+static void encode_tree(const std::vector<float> & w, int k, uint8_t * dst) {
+    const int64_t QK = 131072;
+    const int     NTAB = 510, PLANE = QK/8;
+    const size_t  bb = (size_t) NTAB*2 + (size_t) k*PLANE;
+    const int     nlevels = 1 << k;
+    const float   lo = -0.35f, hi = 0.35f;
+    auto f32_bf16 = [](float f){ uint32_t b; memcpy(&b,&f,4); return (uint16_t)(b >> 16); };
+    const int64_t nb_blocks = ((int64_t) w.size() + QK - 1) / QK;
+    for (int64_t b = 0; b < nb_blocks; ++b) {
+        uint8_t * blk = dst + (size_t) b*bb;
+        uint16_t * tables = (uint16_t *) blk;
+        uint8_t  * planes = blk + NTAB*2;
+        memset(blk, 0, bb);
+        // heap tree[2:512]: a k-bit prefix reads node 2^k+p, stored at 2^k+p-2
+        const int base = nlevels - 2;
+        for (int p = 0; p < nlevels; ++p) {
+            tables[base + p] = f32_bf16(lo + (p + 0.5f)*(hi - lo)/nlevels);
+        }
+        for (int64_t wi = 0; wi < QK; ++wi) {
+            const int64_t g = b*QK + wi;
+            const float v = (g < (int64_t) w.size()) ? w[g] : 0.0f;
+            int p = (int) ((v - lo)/(hi - lo)*nlevels);
+            if (p < 0) p = 0;
+            if (p >= nlevels) p = nlevels - 1;
+            for (int pl = 0; pl < k; ++pl) {
+                if ((p >> (k - 1 - pl)) & 1) {
+                    planes[pl*PLANE + (wi >> 3)] |= (uint8_t)(1u << (7 - (wi & 7)));
+                }
+            }
+        }
+    }
+}
+
 static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     const tensor_data_params & params = *(const tensor_data_params *) userdata;
 
@@ -174,6 +220,21 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
             tmp16[i] = ggml_fp32_to_fp16(tmp[i]);
         }
         ggml_backend_tensor_set(tensor, tmp16.data(), 0, ggml_nbytes(tensor));
+    } else if (tensor->type == GGML_TYPE_TREE2 || tensor->type == GGML_TYPE_TREE4) {
+        // per-expert, block-aligned: each expert matrix (ne0*ne1) is its own run
+        // of whole 131072-weight blocks so experts never share a block
+        const int k = (tensor->type == GGML_TYPE_TREE2) ? 2 : 4;
+        const int64_t QK = 131072;
+        const size_t  bb = (size_t) 510*2 + (size_t) k*16384;
+        const int64_t n_expert = tensor->ne[2];
+        const int64_t per_mat  = tensor->ne[0]*tensor->ne[1];
+        const size_t  per_expert_bytes = (size_t)((per_mat + QK - 1)/QK) * bb;
+        std::vector<uint8_t> packed(ggml_nbytes(tensor), 0);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            std::vector<float> slice(tmp.begin() + e*per_mat, tmp.begin() + (e + 1)*per_mat);
+            encode_tree(slice, k, packed.data() + (size_t) e*per_expert_bytes);
+        }
+        ggml_backend_tensor_set(tensor, packed.data(), 0, packed.size());
     } else {
         GGML_ABORT("fatal error");
     }
@@ -953,6 +1014,35 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         gguf_add_tensor(ms.gguf_ctx, &t);
         ggml_format_name(&t, "convnext.%" PRIu32 ".dw.weight", il);
         gguf_add_tensor(ms.gguf_ctx, &t);
+    }
+
+    // DSV4-Flash tree-codebook smoke: mark the MoE routed-expert tensors as
+    // TREE2/TREE4 so create_tensor types them accordingly (in user-metadata mode
+    // only the type is read from the meta; the arch supplies the logical dims).
+    if (moe) {
+        const int tk = tree_moe_k();
+        if (tk) {
+            const ggml_type type = (tk == 2) ? GGML_TYPE_TREE2 : GGML_TYPE_TREE4;
+            auto add_tree_meta = [&](const char * name) {
+                ggml_tensor t;
+                memset(&t, 0, sizeof(ggml_tensor));
+                t.type = type;
+                t.ne[0] = n_embd; t.ne[1] = n_ff; t.ne[2] = 2; t.ne[3] = 1;
+                t.nb[0] = ggml_type_size(type);
+                t.nb[1] = ggml_row_size(type, t.ne[0]);
+                t.nb[2] = t.nb[1]*t.ne[1];
+                t.nb[3] = t.nb[2]*t.ne[2];
+                ggml_set_name(&t, name);
+                gguf_add_tensor(ms.gguf_ctx, &t);
+            };
+            // cover main + a few extra layers (unused metas are ignored)
+            for (uint32_t il = 0; il < n_layer + 4; il++) {
+                char nm[128];
+                snprintf(nm, sizeof nm, "blk.%u.ffn_gate_exps.weight", il); add_tree_meta(nm);
+                snprintf(nm, sizeof nm, "blk.%u.ffn_up_exps.weight",   il); add_tree_meta(nm);
+                snprintf(nm, sizeof nm, "blk.%u.ffn_down_exps.weight", il); add_tree_meta(nm);
+            }
+        }
     }
     return ret;
 }

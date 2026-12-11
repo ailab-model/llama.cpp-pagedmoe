@@ -1982,6 +1982,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * ids,
           ggml_tensor * slots,
                  bool   cached) const {
+    // DSV4-Flash tree-codebook experts: a 131072-weight block spans multiple
+    // rows, so route to the dedicated tree MoE op (dequant selected experts +
+    // GEMM) instead of the row-based quant mul_mat_id. Raw path: no LoRA/scale/cache.
+    if (w->type == GGML_TYPE_TREE2 || w->type == GGML_TYPE_TREE4) {
+        return ggml_mul_mat_id_tree(ctx0, w, cur, slots ? slots : ids);
+    }
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`

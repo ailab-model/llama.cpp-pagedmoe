@@ -7627,6 +7627,8 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    TREE2   = 44
+    TREE4   = 45
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7879,6 +7881,9 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
+    # tree-codebook: block = 131072 weights; bytes = 510 bf16 tables + k*16384 planes
+    GGMLQuantizationType.TREE2:   (131072, 510 * 2 + 2 * 16384),
+    GGMLQuantizationType.TREE4:   (131072, 510 * 2 + 4 * 16384),
 }
 
 

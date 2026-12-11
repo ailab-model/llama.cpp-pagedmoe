@@ -960,6 +960,21 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 0,
         .is_quantized             = false,
     },
+    [GGML_TYPE_TREE2] = {
+        .type_name                = "tree2",
+        .blck_size                = QK_TREE,
+        .type_size                = sizeof(block_tree2),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tree2,
+        // no from_float_ref: tree packages are produced offline, not quantized at runtime
+    },
+    [GGML_TYPE_TREE4] = {
+        .type_name                = "tree4",
+        .blck_size                = QK_TREE,
+        .type_size                = sizeof(block_tree4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tree4,
+    },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
@@ -1316,11 +1331,32 @@ int64_t ggml_nrows(const struct ggml_tensor * tensor) {
     return tensor->ne[1]*tensor->ne[2]*tensor->ne[3];
 }
 
+// DSV4-Flash tree-codebook helpers. A block is 131072 weights, larger than a
+// matrix row, so these types are sized by whole blocks (see ggml_nbytes etc.).
+static inline bool ggml_is_tree_type(enum ggml_type type) {
+    return type == GGML_TYPE_TREE2 || type == GGML_TYPE_TREE4;
+}
+static inline size_t ggml_tree_block_bytes(enum ggml_type type) {
+    const int k = (type == GGML_TYPE_TREE2) ? 2 : 4;
+    return (size_t) TREE_NTAB*2 + (size_t) k*TREE_PLANE_BYTES;
+}
+static inline size_t ggml_tree_bytes(enum ggml_type type, int64_t ne) {
+    return (size_t)((ne + QK_TREE - 1)/QK_TREE) * ggml_tree_block_bytes(type);
+}
+
 size_t ggml_nbytes(const struct ggml_tensor * tensor) {
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
         if (tensor->ne[i] <= 0) {
             return 0;
         }
+    }
+
+    if (ggml_is_tree_type(tensor->type)) {
+        // tree experts tile one matrix (ne0*ne1) into whole 131072-weight blocks
+        // per higher-dim slice (ne2*ne3), so each expert is block-aligned and the
+        // per-expert byte stride is exact (no cross-expert bleed, no OOB)
+        const int64_t per_mat = tensor->ne[0]*tensor->ne[1];
+        return ggml_tree_bytes(tensor->type, per_mat) * tensor->ne[2] * tensor->ne[3];
     }
 
     size_t nbytes;
@@ -1360,6 +1396,11 @@ size_t ggml_type_size(enum ggml_type type) {
 size_t ggml_row_size(enum ggml_type type, int64_t ne) {
     assert(type >= 0);
     assert(type < GGML_TYPE_COUNT);
+    // tree-codebook: a 131072-weight block is larger than a row, so size by
+    // whole blocks covering ne elements (packed in native element order)
+    if (ggml_is_tree_type(type)) {
+        return ggml_tree_bytes(type, ne);
+    }
     assert(ne % ggml_blck_size(type) == 0);
     return ggml_type_size(type)*ne/ggml_blck_size(type);
 }
@@ -1504,6 +1545,10 @@ bool ggml_is_transposed(const struct ggml_tensor * tensor) {
 }
 
 static bool ggml_is_contiguous_m_n(const struct ggml_tensor * tensor, int m, int n) {
+    // tree experts are always stored as a dense run of whole blocks per expert
+    if (ggml_is_tree_type(tensor->type)) {
+        return true;
+    }
     size_t next_nb = ggml_type_size(tensor->type);
     if (tensor->ne[0] != ggml_blck_size(tensor->type) && tensor->nb[0] != next_nb) {
         return false;
@@ -1877,7 +1922,12 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         }
     } else {
         result->nb[0] = ggml_type_size(type);
-        result->nb[1] = result->nb[0]*(result->ne[0]/ggml_blck_size(type));
+        // tree types: block > row, so size nb[1] by whole blocks (keeps nb[1] >=
+        // nb[0], not mistaken for transposed); all other types keep the original
+        // ne0/blck formula exactly (no new asserts)
+        result->nb[1] = ggml_is_tree_type(type)
+            ? ggml_tree_bytes(type, result->ne[0])
+            : result->nb[0]*(result->ne[0]/ggml_blck_size(type));
         for (int i = 2; i < GGML_MAX_DIMS; i++) {
             result->nb[i] = result->nb[i - 1]*result->ne[i - 1];
         }
@@ -6356,6 +6406,70 @@ struct ggml_tensor * ggml_custom_4d(
     }
 
     return result;
+}
+
+// ggml_mul_mat_id_tree: MoE expert matmul for tree-codebook (TREE2/TREE4) experts.
+// A 131072-weight shared-codebook block spans multiple matrix rows, so these
+// experts cannot go through the row-based quant mul_mat_id. This runs as a custom
+// op: for each token, dequantize only its selected experts' rows, then GEMM.
+// Everything is derived from the tensors (no userdata): n_in from the activation,
+// n_out/n_used/n_tokens from the result, k from the expert tensor type.
+static void ggml_tree_moe_compute(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(userdata);
+    const struct ggml_tensor * exps = dst->src[0];
+    const struct ggml_tensor * x    = dst->src[1];
+    const struct ggml_tensor * ids  = dst->src[2];
+
+    const int64_t n_in     = x->ne[0];
+    const int64_t n_out    = dst->ne[0];
+    const int64_t n_used   = dst->ne[1];
+    const int64_t n_tokens = dst->ne[2];
+    const int64_t n_expert = exps->ne[2];
+    const int     k        = (exps->type == GGML_TYPE_TREE2) ? 2 : 4;
+    // per-expert slabs are whole-block aligned (ggml_nbytes), so this is exact
+    GGML_ASSERT(ggml_nbytes(exps) % n_expert == 0);
+    const size_t  per_expert_bytes = ggml_nbytes(exps) / n_expert;
+    const uint8_t * exps_data = (const uint8_t *) exps->data;
+
+    float * rowbuf = (float *) malloc(n_in * sizeof(float));
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        for (int64_t s = 0; s < n_used; ++s) {
+            const int32_t e = *(const int32_t *)((const char *) ids->data + s*ids->nb[0] + t*ids->nb[1]);
+            float * dst_col = (float *)((char *) dst->data + s*dst->nb[1] + t*dst->nb[2]);
+            if (e < 0) {
+                for (int64_t r = ith; r < n_out; r += nth) dst_col[r] = 0.0f;
+                continue;
+            }
+            const int64_t i11 = x->ne[1] > 1 ? (s % x->ne[1]) : 0;
+            const float * xc = (const float *)((const char *) x->data + i11*x->nb[1] + t*x->nb[2]);
+            const uint8_t * slab = exps_data + (size_t) e * per_expert_bytes;
+            for (int64_t r = ith; r < n_out; r += nth) {
+                dequantize_tree_range(slab, k, r*n_in, n_in, rowbuf);
+                float acc = 0.0f;
+                for (int64_t c = 0; c < n_in; ++c) {
+                    acc += rowbuf[c]*xc[c];
+                }
+                dst_col[r] = acc;
+            }
+        }
+    }
+    free(rowbuf);
+}
+
+struct ggml_tensor * ggml_mul_mat_id_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,    // experts, TREE2/TREE4, logical ne [n_in, n_out, n_expert]
+        struct ggml_tensor  * b,     // activations, F32 [n_in, n_used|1, n_tokens]
+        struct ggml_tensor  * ids) { // I32 [n_used, n_tokens]
+    GGML_ASSERT(as->type == GGML_TYPE_TREE2 || as->type == GGML_TYPE_TREE4);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(as->ne[0] == b->ne[0]); // n_in must match
+    const int64_t n_out    = as->ne[1];
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tokens = b->ne[2];
+    struct ggml_tensor * args[3] = { as, b, ids };
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, n_out, n_used, n_tokens, 1,
+            args, 3, ggml_tree_moe_compute, GGML_N_TASKS_MAX, NULL);
 }
 
 struct ggml_tensor * ggml_custom_inplace(

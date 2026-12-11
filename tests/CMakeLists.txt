@@ -365,6 +365,14 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
   llama_build_and_test(test-opt.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
+
+# DSV4-Flash tree-codebook: per-expert MoE decode (incl. NON-block-aligned experts)
+# checked against an INDEPENDENT closed-form reference, plus the Q4_0 transposed-view
+# contiguity regression. Links ggml-base only (no compute backend), so it is portable
+# across the CI matrix (incl. GGML_BACKEND_DL). Needs ggml/src for the internal
+# ggml-common.h / ggml-quants.h headers.
+llama_build_and_test(test-tree-moe.c  LABEL "main"  LINK ggml)
+target_include_directories(test-tree-moe  PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 if (GGML_METAL AND NOT GGML_BACKEND_DL)
     # calls the Metal backend's graph optimizer and fusion table directly
     llama_build_and_test(test-metal-graph-optimize.cpp  LABEL "main behavior backend"  LINK ggml ggml-metal)
