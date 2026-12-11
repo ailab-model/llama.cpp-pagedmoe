@@ -612,6 +612,31 @@ static void ggml_dequantize_tree_core(const ggml_half * GGML_RESTRICT tables,
     }
 }
 
+// decode n logical elements [g0, g0+n) from a packed tree slab (a run of
+// k_planes-plane blocks laid out in native element order, 131072 per block).
+// Used by the MoE per-expert path: an output row of n_in weights can start
+// mid-block, so row-aligned dequant is not enough. scales/offsets reserved
+// (NULL for raw). Confirm plane/table ordering against the fixture.
+void dequantize_tree_range(const void * GGML_RESTRICT slab, int k_planes,
+                           int64_t g0, int64_t n, float * GGML_RESTRICT y) {
+    const size_t block_bytes = (size_t) TREE_NTAB * 2 + (size_t) k_planes * TREE_PLANE_BYTES;
+    for (int64_t j = 0; j < n; ++j) {
+        const int64_t g = g0 + j;
+        const int64_t b = g / QK_TREE;
+        const int64_t w = g % QK_TREE;
+        const uint8_t * blk    = (const uint8_t *) slab + (size_t) b * block_bytes;
+        const ggml_half * tables = (const ggml_half *) blk;
+        const uint8_t   * planes = blk + TREE_NTAB * 2;
+        unsigned prefix = 0;
+        for (int pl = 0; pl < k_planes; ++pl) {
+            const uint8_t * plane = planes + (int64_t) pl * TREE_PLANE_BYTES;
+            unsigned bit = (plane[w >> 3] >> (7 - (w & 7))) & 1u;
+            prefix |= bit << (k_planes - 1 - pl);
+        }
+        y[j] = ggml_tree_bf16_to_f32(tables[ggml_tree_table_index(k_planes, prefix)]);
+    }
+}
+
 void dequantize_row_tree2(const block_tree2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_TREE == 0);
     const int64_t nb = k / QK_TREE;
