@@ -1331,6 +1331,19 @@ int64_t ggml_nrows(const struct ggml_tensor * tensor) {
     return tensor->ne[1]*tensor->ne[2]*tensor->ne[3];
 }
 
+// DSV4-Flash tree-codebook helpers. A block is 131072 weights, larger than a
+// matrix row, so these types are sized by whole blocks (see ggml_nbytes etc.).
+static inline bool ggml_is_tree_type(enum ggml_type type) {
+    return type == GGML_TYPE_TREE2 || type == GGML_TYPE_TREE4;
+}
+static inline size_t ggml_tree_block_bytes(enum ggml_type type) {
+    const int k = (type == GGML_TYPE_TREE2) ? 2 : 4;
+    return (size_t) TREE_NTAB*2 + (size_t) k*TREE_PLANE_BYTES;
+}
+static inline size_t ggml_tree_bytes(enum ggml_type type, int64_t ne) {
+    return (size_t)((ne + QK_TREE - 1)/QK_TREE) * ggml_tree_block_bytes(type);
+}
+
 size_t ggml_nbytes(const struct ggml_tensor * tensor) {
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
         if (tensor->ne[i] <= 0) {
@@ -1338,11 +1351,12 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         }
     }
 
-    if (tensor->type == GGML_TYPE_TREE2 || tensor->type == GGML_TYPE_TREE4) {
-        const int k = (tensor->type == GGML_TYPE_TREE2) ? 2 : 4;
-        const size_t bb = (size_t) TREE_NTAB*2 + (size_t) k*TREE_PLANE_BYTES;
-        const int64_t ne = tensor->ne[0]*tensor->ne[1]*tensor->ne[2]*tensor->ne[3];
-        return (size_t)((ne + QK_TREE - 1)/QK_TREE) * bb;
+    if (ggml_is_tree_type(tensor->type)) {
+        // tree experts tile one matrix (ne0*ne1) into whole 131072-weight blocks
+        // per higher-dim slice (ne2*ne3), so each expert is block-aligned and the
+        // per-expert byte stride is exact (no cross-expert bleed, no OOB)
+        const int64_t per_mat = tensor->ne[0]*tensor->ne[1];
+        return ggml_tree_bytes(tensor->type, per_mat) * tensor->ne[2] * tensor->ne[3];
     }
 
     size_t nbytes;
@@ -1384,10 +1398,8 @@ size_t ggml_row_size(enum ggml_type type, int64_t ne) {
     assert(type < GGML_TYPE_COUNT);
     // tree-codebook: a 131072-weight block is larger than a row, so size by
     // whole blocks covering ne elements (packed in native element order)
-    if (type == GGML_TYPE_TREE2 || type == GGML_TYPE_TREE4) {
-        const int k = (type == GGML_TYPE_TREE2) ? 2 : 4;
-        const size_t bb = (size_t) TREE_NTAB*2 + (size_t) k*TREE_PLANE_BYTES;
-        return (size_t)((ne + QK_TREE - 1)/QK_TREE) * bb;
+    if (ggml_is_tree_type(type)) {
+        return ggml_tree_bytes(type, ne);
     }
     assert(ne % ggml_blck_size(type) == 0);
     return ggml_type_size(type)*ne/ggml_blck_size(type);
@@ -1533,13 +1545,15 @@ bool ggml_is_transposed(const struct ggml_tensor * tensor) {
 }
 
 static bool ggml_is_contiguous_m_n(const struct ggml_tensor * tensor, int m, int n) {
+    // tree experts are always stored as a dense run of whole blocks per expert
+    if (ggml_is_tree_type(tensor->type)) {
+        return true;
+    }
     size_t next_nb = ggml_type_size(tensor->type);
     if (tensor->ne[0] != ggml_blck_size(tensor->type) && tensor->nb[0] != next_nb) {
         return false;
     }
-    // ggml_row_size handles tree-codebook (block > row) sizing; equivalent to
-    // type_size*(ne0/blck) for all other types
-    next_nb = ggml_row_size(tensor->type, tensor->ne[0]);
+    next_nb *= tensor->ne[0]/ggml_blck_size(tensor->type);
     for (int i = 1; i < n; i++) {
         if (i > m) {
             if (tensor->ne[i] != 1 && tensor->nb[i] != next_nb) {
@@ -1908,9 +1922,12 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         }
     } else {
         result->nb[0] = ggml_type_size(type);
-        // ggml_row_size handles tree-codebook (block > row) sizing; using it keeps
-        // nb[1] >= nb[0] so the tensor is not mistaken for transposed
-        result->nb[1] = ggml_row_size(type, result->ne[0]);
+        // tree types: block > row, so size nb[1] by whole blocks (keeps nb[1] >=
+        // nb[0], not mistaken for transposed); all other types keep the original
+        // ne0/blck formula exactly (no new asserts)
+        result->nb[1] = ggml_is_tree_type(type)
+            ? ggml_tree_bytes(type, result->ne[0])
+            : result->nb[0]*(result->ne[0]/ggml_blck_size(type));
         for (int i = 2; i < GGML_MAX_DIMS; i++) {
             result->nb[i] = result->nb[i - 1]*result->ne[i - 1];
         }
@@ -6409,6 +6426,8 @@ static void ggml_tree_moe_compute(struct ggml_tensor * dst, int ith, int nth, vo
     const int64_t n_tokens = dst->ne[2];
     const int64_t n_expert = exps->ne[2];
     const int     k        = (exps->type == GGML_TYPE_TREE2) ? 2 : 4;
+    // per-expert slabs are whole-block aligned (ggml_nbytes), so this is exact
+    GGML_ASSERT(ggml_nbytes(exps) % n_expert == 0);
     const size_t  per_expert_bytes = ggml_nbytes(exps) / n_expert;
     const uint8_t * exps_data = (const uint8_t *) exps->data;
 

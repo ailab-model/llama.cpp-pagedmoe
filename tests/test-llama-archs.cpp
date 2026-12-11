@@ -220,9 +220,19 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
         }
         ggml_backend_tensor_set(tensor, tmp16.data(), 0, ggml_nbytes(tensor));
     } else if (tensor->type == GGML_TYPE_TREE2 || tensor->type == GGML_TYPE_TREE4) {
+        // per-expert, block-aligned: each expert matrix (ne0*ne1) is its own run
+        // of whole 131072-weight blocks so experts never share a block
         const int k = (tensor->type == GGML_TYPE_TREE2) ? 2 : 4;
-        std::vector<uint8_t> packed(ggml_nbytes(tensor));
-        encode_tree(tmp, k, packed.data());
+        const int64_t QK = 131072;
+        const size_t  bb = (size_t) 510*2 + (size_t) k*16384;
+        const int64_t n_expert = tensor->ne[2];
+        const int64_t per_mat  = tensor->ne[0]*tensor->ne[1];
+        const size_t  per_expert_bytes = (size_t)((per_mat + QK - 1)/QK) * bb;
+        std::vector<uint8_t> packed(ggml_nbytes(tensor), 0);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            std::vector<float> slice(tmp.begin() + e*per_mat, tmp.begin() + (e + 1)*per_mat);
+            encode_tree(slice, k, packed.data() + (size_t) e*per_expert_bytes);
+        }
         ggml_backend_tensor_set(tensor, packed.data(), 0, packed.size());
     } else {
         GGML_ABORT("fatal error");

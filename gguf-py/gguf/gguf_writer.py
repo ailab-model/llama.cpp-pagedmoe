@@ -365,7 +365,13 @@ class GGUFWriter:
         else:
             dtype = raw_dtype
             if tensor_dtype == np.uint8:
-                tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
+                # tree-codebook blocks (131072 weights) span multiple rows, so the
+                # per-row byte<->logical conversion does not apply; the caller passes
+                # the logical shape via raw_shape and the packed byte count directly
+                if raw_dtype in (GGMLQuantizationType.TREE2, GGMLQuantizationType.TREE4):
+                    pass
+                else:
+                    tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
 
         # make sure there is at least one tensor before splitting
         if len(self.tensors[-1]) > 0:
