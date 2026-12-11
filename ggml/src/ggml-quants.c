@@ -569,6 +569,65 @@ void dequantize_row_q8_0(const block_q8_0 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+// ---- DSV4-Flash tree-codebook decode (TREE2 / TREE4) ----
+// bf16 bit pattern -> f32 (tables store bf16, not fp16, so no fp16 table).
+static inline float ggml_tree_bf16_to_f32(ggml_half h) {
+    uint32_t bits = ((uint32_t) h) << 16;
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+// table slot for a depth-d prefix: leaves (d==8) -> prefix; internal d in 1..7
+// -> 256 + (2^d - 2) + prefix. Confirm node ordering against the numeric fixture.
+static inline int ggml_tree_table_index(int depth, unsigned prefix) {
+    if (depth >= 8) {
+        return (int) prefix;
+    }
+    return TREE_NLEAF + ((1 << depth) - 2) + (int) prefix;
+}
+
+// shared core. k_planes in {2,4}. scales/offsets are reserved for the future
+// per-group affine variant (y = scale*v + offset); raw path passes NULL and
+// stays bit-exact with the offline package. group = weights per scale entry.
+static void ggml_dequantize_tree_core(const ggml_half * GGML_RESTRICT tables,
+                                      const uint8_t * GGML_RESTRICT planes,
+                                      int k_planes, float * GGML_RESTRICT y,
+                                      const ggml_half * scales, const ggml_half * offsets, int64_t group) {
+    for (int64_t i = 0; i < QK_TREE; ++i) {
+        unsigned prefix = 0;
+        for (int pl = 0; pl < k_planes; ++pl) {
+            const uint8_t * plane = planes + (int64_t) pl * TREE_PLANE_BYTES;
+            unsigned bit = (plane[i >> 3] >> (7 - (i & 7))) & 1u; // plane 0 = MSB, byte MSB first
+            prefix |= bit << (k_planes - 1 - pl);
+        }
+        float v = ggml_tree_bf16_to_f32(tables[ggml_tree_table_index(k_planes, prefix)]);
+        if (scales) {
+            int64_t g = group > 0 ? i / group : 0;
+            float s = ggml_tree_bf16_to_f32(scales[g]);
+            float o = offsets ? ggml_tree_bf16_to_f32(offsets[g]) : 0.0f;
+            v = s * v + o;
+        }
+        y[i] = v;
+    }
+}
+
+void dequantize_row_tree2(const block_tree2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TREE == 0);
+    const int64_t nb = k / QK_TREE;
+    for (int64_t b = 0; b < nb; ++b) {
+        ggml_dequantize_tree_core(x[b].tables, x[b].planes, 2, y + b*QK_TREE, NULL, NULL, 0);
+    }
+}
+
+void dequantize_row_tree4(const block_tree4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TREE == 0);
+    const int64_t nb = k / QK_TREE;
+    for (int64_t b = 0; b < nb; ++b) {
+        ggml_dequantize_tree_core(x[b].tables, x[b].planes, 4, y + b*QK_TREE, NULL, NULL, 0);
+    }
+}
+
 void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MXFP4;
 

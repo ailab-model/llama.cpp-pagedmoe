@@ -422,6 +422,17 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_I32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
     },
+    // TREE2/TREE4 are decoded via to_float (type_traits) in a dedicated MoE
+    // expert path (piece 3); they do not use the generic per-row vec_dot.
+    // vec_dot_type F32 + nrows 1 keep the traits well formed.
+    [GGML_TYPE_TREE2] = {
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_TREE4] = {
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
 };
 
 const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {

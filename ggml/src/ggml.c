@@ -960,6 +960,21 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 0,
         .is_quantized             = false,
     },
+    [GGML_TYPE_TREE2] = {
+        .type_name                = "tree2",
+        .blck_size                = QK_TREE,
+        .type_size                = sizeof(block_tree2),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tree2,
+        // no from_float_ref: tree packages are produced offline, not quantized at runtime
+    },
+    [GGML_TYPE_TREE4] = {
+        .type_name                = "tree4",
+        .blck_size                = QK_TREE,
+        .type_size                = sizeof(block_tree4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tree4,
+    },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {

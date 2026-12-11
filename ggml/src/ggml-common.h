@@ -287,6 +287,30 @@ typedef struct {
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
 
+// DSV4-Flash tree-codebook quant (PagedMoE).
+// One tree per QK_TREE weights. tables = 256 leaves + 254 internal nodes
+// (depths 1..7), stored as bf16 bit patterns. planes = k MSB bit-planes of the
+// 8-bit leaf index (k = 2 for TREE2, 4 for TREE4). A k-bit prefix walks the tree
+// to depth k and dequantizes to that node's bf16 value. Raw variant has no
+// scaling; a per-group scale/offset (affine) variant is reserved as a sibling
+// type, so the layout here is NOT extended with scale bytes (keeps bit-exact
+// with the raw offline package).
+#define QK_TREE          131072
+#define TREE_NLEAF       256
+#define TREE_NINT        254
+#define TREE_NTAB        (TREE_NLEAF + TREE_NINT) // 510 bf16 = 1020 bytes
+#define TREE_PLANE_BYTES (QK_TREE / 8)            // 16384 bytes per plane
+typedef struct {
+    ggml_half tables[TREE_NTAB];           // bf16 codebook (leaves + internal)
+    uint8_t   planes[2 * TREE_PLANE_BYTES]; // top 2 bit-planes
+} block_tree2;
+static_assert(sizeof(block_tree2) == TREE_NTAB * 2 + 2 * TREE_PLANE_BYTES, "wrong tree2 block size/padding");
+typedef struct {
+    ggml_half tables[TREE_NTAB];           // bf16 codebook (leaves + internal)
+    uint8_t   planes[4 * TREE_PLANE_BYTES]; // top 4 bit-planes
+} block_tree4;
+static_assert(sizeof(block_tree4) == TREE_NTAB * 2 + 4 * TREE_PLANE_BYTES, "wrong tree4 block size/padding");
+
 //
 // Super-block quantization structures
 //
