@@ -732,8 +732,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
 
+            // tree-codebook types pack a 131072-weight block that spans multiple
+            // rows, so ne[0] need not be a multiple of the block size; sizes come
+            // from ggml_row_size / ggml_nbytes (special-cased for these types).
+            const bool is_tree = info.t.type == GGML_TYPE_TREE2 || info.t.type == GGML_TYPE_TREE4;
+
             // check that row size is divisible by block size
-            if (blck_size == 0 || info.t.ne[0] % blck_size != 0) {
+            if (!is_tree && (blck_size == 0 || info.t.ne[0] % blck_size != 0)) {
                 GGML_LOG_ERROR("%s: tensor '%s' of type %d (%s) has %" PRId64 " elements per row, "
                     "not a multiple of block size (%" PRId64 ")\n",
                     __func__, info.t.name, (int) info.t.type, ggml_type_name(info.t.type), info.t.ne[0], blck_size);
@@ -751,7 +756,8 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
             // calculate byte offsets given the tensor shape and type
             info.t.nb[0] = type_size;
-            info.t.nb[1] = info.t.nb[0]*(info.t.ne[0]/blck_size);
+            info.t.nb[1] = is_tree ? ggml_row_size(info.t.type, info.t.ne[0])
+                                   : info.t.nb[0]*(info.t.ne[0]/blck_size);
             for (int j = 2; j < GGML_MAX_DIMS; ++j) {
                 info.t.nb[j] = info.t.nb[j - 1]*info.t.ne[j - 1];
             }

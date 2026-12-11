@@ -2670,6 +2670,15 @@ extern "C" {
 #define GGML_INTERNAL_OP_PARAMS 8
     // the params of an internal op are stored in the op_params of the node, starting at this index
 
+    // MoE expert matmul for DSV4-Flash tree-codebook experts (TREE2/TREE4).
+    // as: experts [n_in, n_out, n_expert] (TREE type); b: activations [n_in, n_used|1, n_tokens];
+    // ids: [n_used, n_tokens] (i32). result: [n_out, n_used, n_tokens] (f32).
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids);
+
     GGML_API struct ggml_tensor * ggml_custom_4d(
             struct ggml_context * ctx,
             enum ggml_type        type,
