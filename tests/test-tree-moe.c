@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "ggml.h"
 #define GGML_COMMON_DECL_C
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
@@ -94,6 +95,21 @@ int main(void){
     // BLOCKER 2: per_mat not a multiple of 131072 -> per-expert ceil to 2 blocks
     rc |= run_case("BLOCKER2 non-aligned",      4, 512, 300, 4, 2, 3, ids); // 153600
     rc |= run_case("BLOCKER2 non-aligned tree2",2, 384, 200, 4, 2, 3, ids); // 76800 (<1 blk)
+
+    // blocker-1 regression: a transposed Q4_0 view must report not-contiguous,
+    // not abort (ggml_is_contiguous must keep the original non-tree path).
+    // ggml_new_tensor/transpose/is_contiguous are ggml-base, no compute backend.
+    {
+        struct ggml_init_params ip = { 16*1024*1024, NULL, true };
+        struct ggml_context *ctx = ggml_init(ip);
+        struct ggml_tensor *q  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 32, 2);
+        struct ggml_tensor *qt = ggml_transpose(ctx, q);
+        int ok = ggml_is_contiguous(q) && !ggml_is_contiguous(qt);
+        printf("blocker1: Q4_0 contig=%d transposed=%d -> %s\n",
+               ggml_is_contiguous(q), ggml_is_contiguous(qt), ok?"PASS":"FAIL");
+        rc |= ok?0:1;
+        ggml_free(ctx);
+    }
     printf("%s\n", rc==0 ? "ALL PASS" : "FAILURES");
     return rc;
 }
