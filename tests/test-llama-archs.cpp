@@ -178,8 +178,8 @@ static void encode_tree(const std::vector<float> & w, int k, uint8_t * dst) {
         uint16_t * tables = (uint16_t *) blk;
         uint8_t  * planes = blk + NTAB*2;
         memset(blk, 0, bb);
-        // depth-k internal nodes hold the bucket centers (index 256 + (2^k-2) + p)
-        const int base = NLEAF + (nlevels - 2);
+        // heap tree[2:512]: a k-bit prefix reads node 2^k+p, stored at 2^k+p-2
+        const int base = nlevels - 2;
         for (int p = 0; p < nlevels; ++p) {
             tables[base + p] = f32_bf16(lo + (p + 0.5f)*(hi - lo)/nlevels);
         }

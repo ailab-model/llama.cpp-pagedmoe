@@ -578,13 +578,12 @@ static inline float ggml_tree_bf16_to_f32(ggml_half h) {
     return f;
 }
 
-// table slot for a depth-d prefix: leaves (d==8) -> prefix; internal d in 1..7
-// -> 256 + (2^d - 2) + prefix. Confirm node ordering against the numeric fixture.
-static inline int ggml_tree_table_index(int depth, unsigned prefix) {
-    if (depth >= 8) {
-        return (int) prefix;
-    }
-    return TREE_NLEAF + ((1 << depth) - 2) + (int) prefix;
+// table slot for a b-bit prefix (PagedMoE spec v1, authoritative).
+// .tables holds the heap-ordered tree[2:512] (510 nodes, root at heap index 1
+// excluded). A b-bit prefix selects heap node 2^b + idx (b=8 -> leaves 256..511),
+// stored at position 2^b + idx - 2. Holds for b in {2,4,8}.
+static inline int ggml_tree_table_index(int b, unsigned prefix) {
+    return (1 << b) + (int) prefix - 2;
 }
 
 // shared core. k_planes in {2,4}. scales/offsets are reserved for the future
