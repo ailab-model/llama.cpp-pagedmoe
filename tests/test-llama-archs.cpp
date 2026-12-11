@@ -167,7 +167,7 @@ static int tree_moe_k() {
 // enough to produce finite, input-correlated weights for a mechanical smoke.
 static void encode_tree(const std::vector<float> & w, int k, uint8_t * dst) {
     const int64_t QK = 131072;
-    const int     NLEAF = 256, NTAB = 510, PLANE = QK/8;
+    const int     NTAB = 510, PLANE = QK/8;
     const size_t  bb = (size_t) NTAB*2 + (size_t) k*PLANE;
     const int     nlevels = 1 << k;
     const float   lo = -0.35f, hi = 0.35f;
@@ -187,7 +187,8 @@ static void encode_tree(const std::vector<float> & w, int k, uint8_t * dst) {
             const int64_t g = b*QK + wi;
             const float v = (g < (int64_t) w.size()) ? w[g] : 0.0f;
             int p = (int) ((v - lo)/(hi - lo)*nlevels);
-            if (p < 0) p = 0; if (p >= nlevels) p = nlevels - 1;
+            if (p < 0) p = 0;
+            if (p >= nlevels) p = nlevels - 1;
             for (int pl = 0; pl < k; ++pl) {
                 if ((p >> (k - 1 - pl)) & 1) {
                     planes[pl*PLANE + (wi >> 3)] |= (uint8_t)(1u << (7 - (wi & 7)));
